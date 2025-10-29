@@ -1,3 +1,4 @@
+
 import java.io.IOException;
 import java.net.URI;
 import java.net.URLEncoder;
@@ -8,8 +9,10 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Base64;
 import java.util.List;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.locks.ReentrantLock;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 
@@ -17,9 +20,8 @@ public class CrptApi {
 
     private final int requestLimit;
     private final long windowMillis;
-    private volatile long windowStart = System.currentTimeMillis();
-    private volatile int requestCount = 0;
-    private final ReentrantLock lock = new ReentrantLock();
+    private final Semaphore requestSemaphore;
+    private final ScheduledExecutorService scheduler;
 
     private final HttpClient httpClient = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(10))
@@ -31,46 +33,70 @@ public class CrptApi {
     private final Object tokenLock = new Object();
 
     public CrptApi(TimeUnit timeUnit, int requestLimit) {
+
         if (requestLimit <= 0) {
             throw new IllegalArgumentException("requestLimit must be positive");
         }
+        this.requestSemaphore = new Semaphore(requestLimit, true);
         this.requestLimit = requestLimit;
         this.windowMillis = timeUnit.toMillis(1);
+        this.scheduler = Executors.newScheduledThreadPool(1, r -> {
+            Thread t = new Thread(r,"CrptApi-Scheduler");
+            t.setDaemon(true);
+            return t;
+        });
+        this.scheduler.scheduleAtFixedRate(
+                () -> requestSemaphore.release(calculatePermitsToRelease()),
+                windowMillis,
+                windowMillis,
+                TimeUnit.MILLISECONDS
+        );
+    }
+
+    private int calculatePermitsToRelease() {
+        int available = requestSemaphore.availablePermits();
+        int toRelease = requestLimit - available;
+        return Math.max(0, toRelease);
     }
 
     public void createDocument(Product product, String signature) throws IOException, InterruptedException {
-        String token = getAuthToken();
 
-        // сериализую объект в json
-        String json = objectMapper.writeValueAsString(product);
-        // полученный json сериализую в байт-код и далее в строку формата Base64
-        String productDocumentBase64 = Base64.getEncoder().encodeToString(json.getBytes(StandardCharsets.UTF_8));
+        requestSemaphore.acquire();
 
-        String pg = "shoes";
-        // собираем все в объект
-        var requestBody = new DocumentRequest(
-                "LP_INTRODUCE_GOODS",
-                "MANUAL",
-                productDocumentBase64,
-                signature
-        );
+            String token = getAuthToken();
 
-        // упаковываю в json готовый product-document
-        String requestBodyJson = objectMapper.writeValueAsString(requestBody);
-        String encodedPg = URLEncoder.encode(pg, StandardCharsets.UTF_8);
+            // сериализую объект в json
+            String json = objectMapper.writeValueAsString(product);
+            // полученный json сериализую в байт-код и далее в строку формата Base64
+            String productDocumentBase64 = Base64.getEncoder().encodeToString(json.getBytes(StandardCharsets.UTF_8));
 
-        // создаем HttpRequest и отправляем через HTTP
-        HttpRequest request = HttpRequest.newBuilder()
-                .uri(URI.create("https://ismp.crpt.ru/api/v3/lk/documents/create?pg=" + encodedPg))
-                .header("Content-Type", "application/json")
-                .header("Authorization", "Bearer " + token)
-                .POST(HttpRequest.BodyPublishers.ofString(requestBodyJson, StandardCharsets.UTF_8))
-                .build();
+            String pg = "shoes";
+            String encodedPg = URLEncoder.encode(pg, StandardCharsets.UTF_8);
 
-        HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
-        if (response.statusCode() != 200) {
-            throw new IOException("API request failed with status " + response.statusCode() + ": " + response.body());
-        }
+            // собираем все в объект
+            var requestBody = new DocumentRequest(
+                    "LP_INTRODUCE_GOODS",
+                    "MANUAL",
+                    productDocumentBase64,
+                    signature
+            );
+
+            // упаковываю в json готовый product-document
+            String requestBodyJson = objectMapper.writeValueAsString(requestBody);
+
+            // создаем HttpRequest и отправляем через HTTP
+            HttpRequest request = HttpRequest.newBuilder()
+                    .uri(URI.create("https://ismp.crpt.ru/api/v3/lk/documents/create?pg=" + encodedPg))
+                    .header("Content-Type", "application/json")
+                    .header("Authorization", "Bearer " + token)
+                    .POST(HttpRequest.BodyPublishers.ofString(requestBodyJson, StandardCharsets.UTF_8))
+                    .build();
+
+            HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+            if (response.statusCode() != 200) {
+                throw new IOException("API request failed with status " + response.statusCode() + ": " + response.body());
+            }
+
     }
 
     private String getAuthToken() throws IOException, InterruptedException {
@@ -82,7 +108,7 @@ public class CrptApi {
             if (authToken != null) {
                 return authToken;
             }
-
+            //отправляю запрос для получении данных для подписи
             HttpRequest getKeyRequest = HttpRequest.newBuilder()
                     .uri(URI.create("https://ismp.crpt.ru/api/v3/auth/cert/key"))
                     .GET()
@@ -93,14 +119,17 @@ public class CrptApi {
                 throw new IOException("Failed to get auth key: " + keyResponse.body());
             }
 
+            //упаковываю в обьект
             AuthKeyResponse keyData = objectMapper.readValue(keyResponse.body(), AuthKeyResponse.class);
 
-            // В продакшене здесь должна быть настоящая подпись в base64
+            // подпись в base64(заглушка)
             String fakeSignatureBase64 = Base64.getEncoder().encodeToString(keyData.data.getBytes(StandardCharsets.UTF_8));
 
+            //подготавливаю подпись для отправки
             var authRequest = new AuthRequest(keyData.uuid, fakeSignatureBase64);
             String authJson = objectMapper.writeValueAsString(authRequest);
 
+            //отправляю запрос на получение токена
             HttpRequest authReq = HttpRequest.newBuilder()
                     .uri(URI.create("https://ismp.crpt.ru/api/v3/auth/cert/"))
                     .header("Content-Type", "application/json")
@@ -111,6 +140,8 @@ public class CrptApi {
             if (authResponse.statusCode() != 200) {
                 throw new IOException("Failed to get auth token: " + authResponse.body());
             }
+
+            //получаю токен
             AuthTokenResponse tokenData = objectMapper.readValue(authResponse.body(), AuthTokenResponse.class);
             this.authToken = tokenData.token;
             return authToken;
@@ -135,6 +166,7 @@ public class CrptApi {
             this.products = products;
         }
 
+        //один конкретный товар
         public static class ProductItem {
             public final String certificateDocument;
             public final String certificateDocumentDate;
@@ -162,6 +194,7 @@ public class CrptApi {
         }
     }
 
+    //DTO для тела запроса создания документа
     private static class DocumentRequest {
         public final String type;
         public final String documentFormat;
@@ -176,11 +209,13 @@ public class CrptApi {
         }
     }
 
+    //ответ от /auth/cert/key
     private static class AuthKeyResponse {
         public String uuid;
         public String data;
     }
 
+    //ответ от /auth/cert/
     private static class AuthRequest {
         public String uuid;
         public String data;
@@ -191,6 +226,7 @@ public class CrptApi {
         }
     }
 
+    //ответ с токеном
     private static class AuthTokenResponse {
         public String token;
     }
